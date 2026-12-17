@@ -13,8 +13,8 @@ case "${dtk_version_value}" in
 esac
 if [[ -z "${PIP_INDEX_PATH:-}" ]]; then
   case "${DTK_VERSION}" in
-    2604) PIP_INDEX_PATH=das_nightly/dtk2604-rc4 ;;
-    2610) PIP_INDEX_PATH=das_nightly/dtk2610 ;;
+    2604) PIP_INDEX_PATH=nightly/dtk2604 ;;
+    2610) PIP_INDEX_PATH=nightly/dtk2610 ;;
     2704) PIP_INDEX_PATH=nightly/dtk2704 ;;
     *) echo "Unsupported DTK version: ${DTK_VERSION}" >&2; exit 1 ;;
   esac
@@ -23,55 +23,33 @@ export DTK_VERSION PIP_INDEX_PATH
 
 pip_install() {
   : "${PYPI_URL:?PYPI_URL repository variable is required}"
-  local package_index="${PIP_INDEX_PATH:-nightly/dtk2604}"
-  # das_nightly only hosts DTK-specific wheels; common Python build/test
-  # dependencies remain in the nightly index for the matching base release.
-  if [[ "${package_index}" == das_nightly/* ]]; then
-    package_index=nightly/dtk2604
-  fi
-  local index_url="${PYPI_URL%/}/${package_index}/+simple/"
   local host="${PYPI_URL#*://}"
   host="${host%%/*}"
   host="${host%%:*}"
-  python -m pip install --index-url "${index_url}" \
+  python -m pip install \
+    --index-url "${PYPI_URL%/}/open/pypi/+simple/" \
     --trusted-host "${host}" "$@"
 }
 
-resolve_torch_package() {
-  python - <<'PY'
-from html.parser import HTMLParser
-from urllib.parse import urljoin
-from urllib.request import urlopen
-from pip._vendor.packaging.tags import sys_tags
-from pip._vendor.packaging.utils import parse_wheel_filename
-import os
+pip_internal() {
+  local pip_command="$1"
+  shift
+  : "${PYPI_URL:?PYPI_URL repository variable is required}"
+  : "${PIP_INDEX_PATH:?PIP_INDEX_PATH is required}"
+  local host="${PYPI_URL#*://}"
+  host="${host%%/*}"
+  host="${host%%:*}"
+  python -m pip "${pip_command}" \
+    --index-url "${PYPI_URL%/}/${PIP_INDEX_PATH}/+simple/" \
+    --trusted-host "${host}" "$@"
+}
 
-class Links(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.hrefs = []
-    def handle_starttag(self, tag, attrs):
-        if tag == "a":
-            self.hrefs.extend(value for key, value in attrs if key == "href")
-
-index = os.environ["PYPI_URL"].rstrip("/") + "/" + os.environ["PIP_INDEX_PATH"] + "/+simple/torch/"
-parser = Links()
-parser.feed(urlopen(index, timeout=30).read().decode())
-supported = set(sys_tags())
-dtk_tag = "dtk" + os.environ["DTK_VERSION"] + "."
-candidates = []
-for href in parser.hrefs:
-    url = urljoin(index, href)
-    filename = url.split("/")[-1].split("#")[0]
-    if not filename.endswith(".whl"):
-        continue
-    name, version, _, tags = parse_wheel_filename(filename)
-    if name == "torch" and str(version).startswith(os.environ["TORCH_VERSION"] + "+" + dtk_tag) and tags & supported:
-        candidates.append((version, url))
-if not candidates:
-    raise SystemExit(f"No compatible torch wheel for {dtk_tag} in {index}")
-print(max(candidates)[1])
-PY
+pip_download_hcu() {
+  local wheel_dir="$1"
+  shift
+  mkdir -p "${wheel_dir}"
+  pip_internal download --no-deps --only-binary=:all: \
+    --dest "${wheel_dir}" "$@"
 }
 
 prepare_hcu() {
@@ -89,14 +67,14 @@ prepare_hcu() {
 }
 
 build_hcu_wheel() {
-  local torch_package
-  torch_package="$(resolve_torch_package)"
-  pip_install "${torch_package}" setuptools wheel
+  : "${LOCAL_RUN_ROOT:?LOCAL_RUN_ROOT is required}"
+  local dependency_dir="${LOCAL_RUN_ROOT}/hcu-deps"
+  pip_download_hcu "${dependency_dir}" "torch==${TORCH_VERSION}"
+  pip_install "${dependency_dir}"/*.whl setuptools wheel
   if [[ "${DTK_VERSION}" == 2604 ]]; then
     prepare_hcu
   fi
   source /opt/dtk/env.sh
-  : "${LOCAL_RUN_ROOT:?LOCAL_RUN_ROOT is required}"
   local raw_wheel_dir="${LOCAL_RUN_ROOT}/raw-dist"
   local wheel_dir="${LOCAL_RUN_ROOT}/dist"
   mkdir -p "${raw_wheel_dir}" "${wheel_dir}"

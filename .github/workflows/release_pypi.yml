@@ -1,0 +1,70 @@
+name: Publish HCU wheels
+
+on:
+  workflow_call:
+    secrets:
+      PYPI_PASSWORD:
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYPI_URL: ${{ vars.PYPI_URL }}
+
+jobs:
+  publish:
+    name: Publish HCU wheel (DTK ${{ matrix.dtk }})
+    runs-on: hygon-build
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dtk: '2604'
+            image: 26.04-ubuntu22.04-py3.10
+            index: nightly/dtk2604
+            torch: 2.11.0
+          - dtk: '2610'
+            image: 26.10-ubuntu22.04-py3.12
+            index: nightly/dtk2610
+            torch: 2.11.0
+          - dtk: '2704'
+            image: 27.04-rockylinux8.6-py3.12
+            index: nightly/dtk2704
+            torch: 2.13.0
+    env:
+      DTK_VERSION: ${{ matrix.dtk }}
+      PIP_INDEX_PATH: ${{ matrix.index }}
+      TORCH_VERSION: ${{ matrix.torch }}
+      LOCAL_RUN_ROOT: /ci_public/ao-das/${{ github.run_id }}/${{ matrix.dtk }}
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.image }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure Git safe directory
+        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+      - name: Repair and upload wheel
+        env:
+          PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+        run: |
+          source .github/scripts/build-hcu-wheel.sh
+          pip_internal install CIUpload
+          CIUpload REPAIR \
+            --dtk_version "${DTK_VERSION}" \
+            --torch_version "${TORCH_VERSION}" \
+            --git_commit "${GITHUB_SHA:0:6}" \
+            -f "${LOCAL_RUN_ROOT}"/dist/*.whl \
+            --outputdir "${LOCAL_RUN_ROOT}/output"
+          CIUpload NIGHTLY \
+            --dtk_version "${DTK_VERSION}" \
+            -f "${LOCAL_RUN_ROOT}"/output/*.whl \
+            --password "${PYPI_PASSWORD}" \
+            --record
