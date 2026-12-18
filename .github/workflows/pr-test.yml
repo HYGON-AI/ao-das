@@ -14,7 +14,12 @@ permissions:
 
 concurrency:
   group: torchao-hcu-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: >-
+    ${{
+      github.event_name != 'pull_request_target' ||
+      github.event.action != 'labeled' ||
+      github.event.label.name == 'ready-hcu'
+    }}
 
 defaults:
   run:
@@ -31,11 +36,12 @@ jobs:
     if: >-
       ${{
         (github.event_name == 'pull_request_target' &&
-         github.event.action == 'labeled' &&
-         github.event.label.name == 'ready-hcu') ||
-         (github.event_name == 'push' &&
-          github.repository == 'HYGON-AI/ao-das') ||
-         github.event_name == 'workflow_dispatch'
+         contains(github.event.pull_request.labels.*.name, 'ready-hcu') &&
+         (github.event.action != 'labeled' ||
+          github.event.label.name == 'ready-hcu')) ||
+        (github.event_name == 'push' &&
+         github.repository == 'HYGON-AI/ao-das') ||
+        github.event_name == 'workflow_dispatch'
       }}
     runs-on: hygon-build
     timeout-minutes: 180
@@ -45,11 +51,11 @@ jobs:
         include:
           - dtk: '2604'
             image: 26.04-ubuntu22.04-py3.10
-            index: das_nightly/dtk2604-rc4
+            index: nightly/dtk2604
             torch: 2.11.0
           - dtk: '2610'
             image: 26.10-ubuntu22.04-py3.12
-            index: das_nightly/dtk2610
+            index: nightly/dtk2610
             torch: 2.11.0
           - dtk: '2704'
             image: 27.04-rockylinux8.6-py3.12
@@ -59,7 +65,7 @@ jobs:
       DTK_VERSION: ${{ matrix.dtk }}
       PIP_INDEX_PATH: ${{ matrix.index }}
       TORCH_VERSION: ${{ matrix.torch }}
-      LOCAL_RUN_ROOT: /ci_public/ao-das/${{ github.run_id }}/${{ github.run_attempt }}/${{ matrix.dtk }}
+      LOCAL_RUN_ROOT: /ci_public/ao-das/${{ github.run_id }}/${{ matrix.dtk }}
     container:
       image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.image }}
     steps:
@@ -92,28 +98,20 @@ jobs:
           git submodule sync --recursive
           git submodule update --init --force --recursive
       - name: Build wheel
-        run: bash .github/scripts/build-hcu-wheel.sh
-      - name: Repair and upload wheel
-        if: >-
-          github.event_name == 'push' &&
-          github.repository == 'HYGON-AI/ao-das' &&
-          github.ref == 'refs/heads/v0.18.0-dev'
-        env:
-          PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
         run: |
-          source .github/scripts/build-hcu-wheel.sh
-          pip_install CIUpload
-          CIUpload REPAIR \
-            --dtk_version "${DTK_VERSION}" \
-            --torch_version "${TORCH_VERSION}" \
-            --git_commit "${GITHUB_SHA:0:6}" \
-            -f "${LOCAL_RUN_ROOT}"/dist/*.whl \
-            --outputdir "${LOCAL_RUN_ROOT}/output"
-          CIUpload NIGHTLY \
-            --dtk_version "${DTK_VERSION}" \
-            -f "${LOCAL_RUN_ROOT}"/output/*.whl \
-            --password "${PYPI_PASSWORD}" \
-            --record
+          rm -rf "${LOCAL_RUN_ROOT}/raw-dist" "${LOCAL_RUN_ROOT}/dist"
+          bash .github/scripts/build-hcu-wheel.sh
+
+  publish:
+    name: Publish HCU wheels
+    needs: build
+    if: >-
+      github.event_name == 'push' &&
+      github.repository == 'HYGON-AI/ao-das' &&
+      github.ref == 'refs/heads/v0.18.0-dev'
+    uses: ./.github/workflows/release_pypi.yml
+    secrets:
+      PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
 
   test:
     name: Test HCU wheel (DTK ${{ matrix.dtk }}, 1 card)
@@ -131,11 +129,11 @@ jobs:
         include:
           - dtk: '2604'
             image: 26.04-ubuntu22.04-py3.10
-            index: das_nightly/dtk2604-rc4
+            index: nightly/dtk2604
             torch: 2.11.0
           - dtk: '2610'
             image: 26.10-ubuntu22.04-py3.12
-            index: das_nightly/dtk2610
+            index: nightly/dtk2610
             torch: 2.11.0
           - dtk: '2704'
             image: 27.04-rockylinux8.6-py3.12
@@ -145,7 +143,7 @@ jobs:
       DTK_VERSION: ${{ matrix.dtk }}
       PIP_INDEX_PATH: ${{ matrix.index }}
       TORCH_VERSION: ${{ matrix.torch }}
-      WHEEL_ROOT: /ci_public/ao-das/${{ github.run_id }}/${{ github.run_attempt }}
+      WHEEL_ROOT: /ci_public/ao-das/${{ github.run_id }}
       LOCAL_RUN_ROOT: /tmp/ao-das/${{ github.run_id }}/${{ github.run_attempt }}/${{ matrix.dtk }}
     container:
       image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.image }}
@@ -189,3 +187,40 @@ jobs:
           cp -a -- "${wheels[0]}" "${LOCAL_RUN_ROOT}/dist/"
       - name: Test HCU wheel
         run: bash .github/scripts/test-hcu.sh
+      - name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hcu-junit-dtk${{ matrix.dtk }}
+          path: reports/junit-dtk${{ matrix.dtk }}.xml
+          if-no-files-found: error
+
+  report:
+    name: HCU test results
+    needs: [build, test]
+    if: >-
+      always() &&
+      github.event_name == 'pull_request_target' &&
+      (needs.test.result == 'success' || needs.test.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+      pull-requests: write
+    steps:
+      - name: Download JUnit results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hcu-junit-dtk*
+          merge-multiple: true
+          path: reports
+      - name: Publish HCU test results
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        with:
+          files: reports/*.xml
+          commit: ${{ github.event.pull_request.head.sha }}
+          check_name: HCU test results
+          comment_title: HCU test results
+          check_run_annotations_branch: '*'
